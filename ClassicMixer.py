@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import ctypes
+import psutil
 import win32api
 import win32gui
 import win32con
@@ -11,10 +12,10 @@ import win32process
 import win32com.client
 from pynput import mouse
 from ctypes import wintypes
+from pycaw.pycaw import AudioUtilities
 from PySide6.QtGui import QIcon, QAction
 from PySide6.QtCore import Qt, QSettings, Signal, QObject, QThread
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon, QApplication, QMessageBox
-
 
 window_name = "volume mixer"
 movable = None
@@ -36,6 +37,8 @@ config = configparser.ConfigParser()
 config.read("custom_size.ini")
 KERNEL_32 = ctypes.WinDLL("kernel32.dll")
 custom_width = int(config["WindowSize"]["width"])
+found_windows = []
+suspended_processes = []
 if custom_width > 1500:
     custom_width = 1500
 
@@ -48,6 +51,9 @@ VK = {
     "DOWN": 0x28,
     "INSERT": 0x2D,
 }
+
+EnumWindows = user_32.EnumWindows
+WND_ENUM_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 class ProcessCheckEntry32(ctypes.Structure):
     _fields_ = [
@@ -62,6 +68,34 @@ class ProcessCheckEntry32(ctypes.Structure):
         ('dwFlags', wintypes.DWORD),
         ('szExeFile', wintypes.CHAR * 260),
     ]
+
+def windows_of(pid):
+    """Return (hwnd, hung) for each visible top-level window owned by pid."""
+    found = []
+    def cb(hwnd, _):
+        p = wintypes.DWORD()
+        user_32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+        if p.value == pid and user_32.IsWindowVisible(hwnd):
+            found.append((hwnd, bool(user_32.IsHungAppWindow(hwnd))))
+        return True
+    EnumWindows(WND_ENUM_PROC(cb), 0)
+    return found
+
+def find_risky():
+    risky = []
+    for s in AudioUtilities.GetAllSessions():
+        proc = s.Process
+        if not proc:
+            continue
+        try:
+            suspended = proc.status() == psutil.STATUS_STOPPED
+            wins = windows_of(proc.pid)
+            hung = any(h for _, h in wins)
+        except psutil.Error:
+            continue
+        if suspended or hung:
+            risky.append((proc.name(), proc.pid, suspended, hung, len(wins)))
+    return risky
 
 def tray_icon():
     global movable, shortcut_thread
@@ -222,7 +256,7 @@ def tray_icon():
         return target_list[0] if target_list else None
 
     def on_click(x, y, _, __):
-        global flag
+        global flag, suspended_processes
         if movable:
             flag = False
             return
@@ -237,6 +271,9 @@ def tray_icon():
                 # noinspection SpellCheckingInspection
                 subprocess.call('taskkill /im sndvol.exe /F', creationflags=subprocess.CREATE_NO_WINDOW)
                 flag = False
+                for process in suspended_processes:
+                    psutil.Process(process).suspend()
+                suspended_processes = []
         else:
             pass
 
@@ -376,6 +413,21 @@ def tray_icon():
 
         return True
 
+    def pid_callback(hwnd, pid):
+        global found_windows
+        # Get the process ID for the window (PID)
+        _, found_pid = win32process.GetWindowThreadProcessId(hwnd)
+        if found_pid == pid:
+            found_windows.append(hwnd)
+
+    # noinspection PyTypeHints
+    def find_window_by_pid(pid):
+        win32gui.EnumWindows(pid_callback, pid)
+        if found_windows:
+            return found_windows[0]
+        else:
+            return None
+
     def is_process_running(process_name: str) -> bool:
         # Take a snapshot of all processes
         h_snapshot = KERNEL_32.CreateToolhelp32Snapshot(0x00000002, 0)
@@ -399,11 +451,28 @@ def tray_icon():
         return found
 
     def launch_and_move_window():
-        global x_min, y_min, x_max, y_max
+        global found_windows, suspended_processes
         # noinspection SpellCheckingInspection
         if is_process_running("sndvol.exe"):
             return
         #noinspection SpellCheckingInspection
+        r = find_risky()
+        if not r:
+            launch_normally()
+        else:
+            for name, pid, sus_p, hung, n_win in find_risky():
+                if sus_p:
+                    psutil.Process(pid).resume()
+                    suspended_processes.append(pid)
+            launch_normally()
+            for sus in suspended_processes:
+                handle = find_window_by_pid(sus)
+                user_32.ShowWindow(handle, win32con.SW_MINIMIZE)
+            found_windows = []
+
+    def launch_normally():
+        global x_min, y_min, x_max, y_max
+        # noinspection SpellCheckingInspection
         proc = subprocess.Popen("sndvol", startupinfo=startupinfo, creationflags=subprocess.CREATE_NO_WINDOW)
         hw_nds = find_hwnd_by_pid(proc.pid)
         title = ""
@@ -435,7 +504,6 @@ def tray_icon():
                 break
             else:
                 time.sleep(0.1)
-
 
     def about_page():
         subprocess.Popen("start https://github.com/7gxycn08/ClassicMixer",
@@ -561,7 +629,7 @@ def tray_icon():
     app.setStyle("Fusion")
     app_settings = QSettings("7gxycn08@Github", "ClassicMixer")
     classic_tray = QSystemTrayIcon()
-    classic_tray.setToolTip("Classic Mixer v3.2")
+    classic_tray.setToolTip("Classic Mixer v3.3")
     classic_tray.setIcon(QIcon(r'Dependency\Resources\sound.ico'))
     module_available = is_module_installed("AudioDeviceCmdlets")
     signals = Signals()
