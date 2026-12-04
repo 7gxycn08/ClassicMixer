@@ -18,6 +18,7 @@ from PySide6.QtCore import Qt, QSettings, Signal, QObject, QThread
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon, QApplication, QMessageBox
 
 window_name = "volume mixer"
+shutting_down = False
 movable = None
 flag = True
 x_min,y_min = None,None
@@ -211,10 +212,11 @@ def tray_icon():
             time.sleep(poll_interval)
 
     def close_tray_icon():
-        global shortcut_thread_running
+        global shortcut_thread_running, shutting_down
         shortcut_thread_running = False
         shortcut_thread.wait()
         move_thread.wait()
+        shutting_down = True
         movable_watchdog.wait()
         classic_tray.hide()
         app.exit()
@@ -258,7 +260,7 @@ def tray_icon():
 
     def detect_snd_vol_close():
         global suspended_processes
-        while True:
+        while not shutting_down:
             # noinspection SpellCheckingInspection
             if not is_process_running("sndvol.exe"):
                 for process in suspended_processes:
