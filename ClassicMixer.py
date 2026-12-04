@@ -215,6 +215,7 @@ def tray_icon():
         shortcut_thread_running = False
         shortcut_thread.wait()
         move_thread.wait()
+        movable_watchdog.wait()
         classic_tray.hide()
         app.exit()
         sys.exit()
@@ -255,10 +256,22 @@ def tray_icon():
         # Return the first match found, or None if empty
         return target_list[0] if target_list else None
 
+    def detect_snd_vol_close():
+        global suspended_processes
+        while True:
+            # noinspection SpellCheckingInspection
+            if not is_process_running("sndvol.exe"):
+                for process in suspended_processes:
+                    psutil.Process(process).suspend()
+                suspended_processes = []
+                break
+            time.sleep(1)
+
     def on_click(x, y, _, __):
         global flag, suspended_processes
         if movable:
             flag = False
+            movable_watchdog.start()
             return
 
         hwnd = find_sndvol_hwnd()
@@ -626,6 +639,8 @@ def tray_icon():
     app = QApplication(sys.argv)
     move_thread = QThread()
     move_thread.run = start_mouse_listener
+    movable_watchdog = QThread()
+    movable_watchdog.run = detect_snd_vol_close
     app.setStyle("Fusion")
     app_settings = QSettings("7gxycn08@Github", "ClassicMixer")
     classic_tray = QSystemTrayIcon()
