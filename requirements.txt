@@ -1,5 +1,5 @@
-PySide6
-pynput
-pywin32
-psutil
 pycaw
+pynput
+psutil
+pywin32
+PySide6
