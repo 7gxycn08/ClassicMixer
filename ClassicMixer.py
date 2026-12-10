@@ -9,7 +9,6 @@ import win32con
 import subprocess
 import configparser
 import win32process
-import win32com.client
 from pynput import mouse
 from ctypes import wintypes
 from pycaw.pycaw import AudioUtilities
@@ -547,47 +546,61 @@ def tray_icon():
         else:
             remove_start_shortcut()
 
+    def check_task():
+        task_name = "ClassicMixer"
+        result = subprocess.run(
+            ["schtasks", "/query", "/tn", task_name],
+            capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW
+        )
+        return result.returncode
+
     def remove_start_shortcut():
-        if already_added_shortcut():
-            exe_name = "ClassicMixer"
-            shortcut_name = exe_name + '.lnk'
-
-            shell = win32com.client.Dispatch("WScript.Shell")
-            startup_folder = shell.SpecialFolders("Startup")
-            shortcut_path = os.path.join(startup_folder, shortcut_name)
-
-            if os.path.exists(shortcut_path):
-                os.remove(shortcut_path)
-
-    def already_added_shortcut():
-        exe_name = "ClassicMixer"
-        shortcut_name = exe_name + '.lnk'
-
-        shell = win32com.client.Dispatch("WScript.Shell")
-        startup_folder = shell.SpecialFolders("Startup")
-        shortcut_path = os.path.join(startup_folder, shortcut_name)
-
-        if os.path.exists(shortcut_path):
-            return True
-        else:
-            return False
+        result = check_task()
+        if result == 0:
+            # noinspection PyBroadException
+            try:
+                subprocess.run(["schtasks", "/delete", "/tn", "ClassicMixer", "/f"], check=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            except Exception:
+                pass
 
     def add_to_startup():
-        if not already_added_shortcut():
-            executable_name = "ClassicMixer.exe"
-            icon_path = fr"{os.getcwd()}\Resources\main.ico"
+        result = check_task()
+        if result == 0:
+            pass
+        else:
+            # noinspection PyBroadException
+            try:
+                work_dir = os.getcwd()
+                app_path = f"{os.getcwd()}\\classicmixer.exe"
+                username = os.getlogin()
+                task_name = "ClassicMixer"
 
-            current_path = os.path.join(os.getcwd(), executable_name)
+                ps_command = fr'''
+                $action = New-ScheduledTaskAction -Execute "{app_path}" -WorkingDirectory "{work_dir}"
+                $trigger = New-ScheduledTaskTrigger -AtLogOn -User "{username}"
+                $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+                $principal = New-ScheduledTaskPrincipal -UserId "{username}" -LogonType Interactive -RunLevel Highest
 
-            shell = win32com.client.Dispatch("WScript.Shell")
-            startup_folder = shell.SpecialFolders("Startup")
-            shortcut_path = os.path.join(startup_folder, executable_name.replace('.exe', '.lnk'))
+                $params = @{{
+                    TaskName  = "{task_name}"
+                    Action    = $action
+                    Trigger   = $trigger
+                    Settings  = $settings
+                    Principal = $principal
+                    Force     = $true
+                }}
 
-            shortcut = shell.CreateShortcut(shortcut_path)
-            shortcut.TargetPath = current_path
-            shortcut.WorkingDirectory = os.getcwd()
-            shortcut.IconLocation = icon_path
-            shortcut.save()
+                Register-ScheduledTask @params
+                '''
+
+                subprocess.run(
+                    ["powershell", "-NonInteractive", "-Command", ps_command],
+                    check=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW
+                )
+            except Exception:
+                pass
 
     def start_box_clicked(checked):
         app_settings.setValue("Start_at_boot", checked)
@@ -595,7 +608,6 @@ def tray_icon():
             add_to_startup()
         else:
             remove_start_shortcut()
-
 
     def shortcut_box_clicked(checked):
         global initial_flag, shortcut_thread_running, shortcut_thread
@@ -646,7 +658,7 @@ def tray_icon():
     app.setStyle("Fusion")
     app_settings = QSettings("7gxycn08@Github", "ClassicMixer")
     classic_tray = QSystemTrayIcon()
-    classic_tray.setToolTip("Classic Mixer v3.3")
+    classic_tray.setToolTip("Classic Mixer v3.4")
     classic_tray.setIcon(QIcon(r'Dependency\Resources\sound.ico'))
     module_available = is_module_installed("AudioDeviceCmdlets")
     signals = Signals()
@@ -668,7 +680,7 @@ def tray_icon():
     sound_output_button = QAction(QIcon(r"Dependency\Resources\gear.ico"), 'Sound Output')
     sound_output_button.triggered.connect(sound_output)
 
-    start_box =  QAction("Start at Boot", menu)
+    start_box =  QAction("Start at login", menu)
     start_box.setCheckable(True)
     start_check = bool(app_settings.value("Start_at_boot", defaultValue=False, type=bool))
     start_box.setChecked(start_check)
