@@ -5,6 +5,8 @@ import ctypes
 import psutil
 import win32api
 import win32gui
+import pywintypes
+from comtypes import COMError
 import win32con
 import subprocess
 import configparser
@@ -13,7 +15,7 @@ from pynput import mouse
 from ctypes import wintypes
 from pycaw.pycaw import AudioUtilities
 from PySide6.QtGui import QIcon, QAction
-from PySide6.QtCore import Qt, QSettings, Signal, QObject, QThread
+from PySide6.QtCore import Qt, QSettings, Signal, QObject, QThread, QTimer
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon, QApplication, QMessageBox
 
 window_name = "volume mixer"
@@ -25,6 +27,8 @@ x_max,y_max = None,None
 initial_flag = None
 shortcut_thread = QThread()
 shortcut_thread_running = True
+wheel_thread = QThread()
+wheel_thread_running = True
 cycle_script = rf"{os.getcwd()}\bin\CycleAudio.ps1"
 current_device_txt = rf"{os.getcwd()}\bin\Current_Device.txt"
 user_32 = ctypes.WinDLL("user32.dll")
@@ -178,6 +182,100 @@ def tray_icon():
         time.sleep(0.1)
 
 
+    def get_master_volume_percent():
+        try:
+            device = AudioUtilities.GetSpeakers()
+            vol = device.EndpointVolume
+            if vol.GetMute():
+                return 0
+            return int(round(vol.GetMasterVolumeLevelScalar() * 100))
+        except (COMError, AttributeError, TypeError, ValueError):
+            try:
+                return int(round(AudioUtilities.GetSpeakers().volume_percent))
+            except (COMError, AttributeError, TypeError, ValueError):
+                return None
+
+    def refresh_tray_tooltip():
+        pct = get_master_volume_percent()
+        classic_tray.setToolTip(
+            f"Classic Mixer v3.5 - Volume: {pct}%" if pct is not None
+            else "Classic Mixer v3.5")
+
+    def change_volume(hex_key_code):
+        volume_control(hex_key_code)
+        # Volume changes asynchronously; refresh the tooltip shortly after.
+        QTimer.singleShot(150, refresh_tray_tooltip)
+
+    # --- Tray-icon wheel volume control -------------------------------------
+    # QSystemTrayIcon exposes no mouse-wheel signal, so listen for wheel
+    # events globally (pynput) and only act while the cursor is over the
+    # notification (tray) area of the taskbar.
+    _wheel_listener: list[mouse.Listener | None] = [None]
+    # (x, y, width, height) in physical pixels; refreshed on the GUI thread
+    # so the pynput listener thread never queries Qt objects directly.
+    _tray_rect: list[tuple[float, float, float, float] | None] = [None]
+
+    def _refresh_tray_rect():
+        try:
+            rect = classic_tray.geometry()
+            if not rect.isNull() and rect.width() > 0:
+                # Qt geometry is in logical pixels, but the pynput listener
+                # (in this DPI-aware process) reports physical pixels.
+                # Convert to physical so the two coordinate systems match
+                # on scaled displays (e.g. 225% => factor 2.25).
+                dpr = QApplication.primaryScreen().devicePixelRatio()
+                _tray_rect[0] = (rect.x() * dpr, rect.y() * dpr,
+                                 rect.width() * dpr, rect.height() * dpr)
+        except (RuntimeError, AttributeError, TypeError, ValueError):
+            pass
+
+    def _cursor_over_tray_area(x=None, y=None):
+        try:
+            if x is None or y is None:
+                x, y = win32api.GetCursorPos()
+            rect = _tray_rect[0]
+            if rect is not None:  # (x, y, width, height) in physical pixels
+                pad = 16  # px slack around the icon, any taskbar orientation
+                rx, ry, rw, rh, = rect
+                return (rx - pad <= x < rx + rw + pad
+                        and ry - pad <= y < ry + rh + pad)
+            # Fallback: find which edge the taskbar is on and test the
+            # notification-area end of it (right for top/bottom, bottom
+            # for left/right taskbars).
+            hwnd = win32gui.FindWindow("Shell_TrayWnd", None)
+            if not hwnd:
+                return False
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            if not (left <= x < right and top <= y < bottom):
+                return False
+            margin = 700
+            if right - left > bottom - top:  # horizontal taskbar
+                return x >= right - margin
+            return y >= bottom - margin
+        except (AttributeError, TypeError, ValueError, OSError, pywintypes.error):
+            return False
+
+    def _on_tray_scroll(x, y, _dx, dy):
+        if not dy or not _cursor_over_tray_area(x, y):
+            return
+        # pynput reports one unit per wheel detent.
+        for _ in range(max(1, abs(dy))):
+            (signals.volume_up_signal if dy > 0
+             else signals.volume_down_signal).emit()
+
+    def tray_wheel_listener():
+        global wheel_thread_running
+        listener = mouse.Listener(on_scroll=_on_tray_scroll)
+        _wheel_listener[0] = listener
+        listener.start()
+        try:
+            while wheel_thread_running:
+                time.sleep(0.1)
+        finally:
+            listener.stop()
+            listener.join()
+            _wheel_listener[0] = None
+
     def mute():
         cmd = [
             "powershell.exe",
@@ -212,6 +310,11 @@ def tray_icon():
 
     def close_tray_icon():
         global shortcut_thread_running, shutting_down
+        global wheel_thread_running
+        wheel_thread_running = False
+        if wheel_thread.isRunning():
+            wheel_thread.quit()
+            wheel_thread.wait()
         shortcut_thread_running = False
         shortcut_thread.wait()
         move_thread.wait()
@@ -658,14 +761,14 @@ def tray_icon():
     app.setStyle("Fusion")
     app_settings = QSettings("7gxycn08@Github", "ClassicMixer")
     classic_tray = QSystemTrayIcon()
-    classic_tray.setToolTip("Classic Mixer v3.4")
+    classic_tray.setToolTip("Classic Mixer v3.5")
     classic_tray.setIcon(QIcon(r'Dependency\Resources\sound.ico'))
     module_available = is_module_installed("AudioDeviceCmdlets")
     signals = Signals()
     signals.cycle_left_signal.connect(cycle_audio_left)
     signals.cycle_right_signal.connect(cycle_audio_right)
-    signals.volume_up_signal.connect(lambda: volume_control(0xAF))
-    signals.volume_down_signal.connect(lambda: volume_control(0xAE))
+    signals.volume_up_signal.connect(lambda: change_volume(0xAF))
+    signals.volume_down_signal.connect(lambda: change_volume(0xAE))
     signals.error_signal.connect(on_error_show_msg)
     signals.mute_signal.connect(mute)
 
@@ -719,7 +822,19 @@ def tray_icon():
         shortcut_thread.run = shortcuts_listener
         shortcut_thread.start()
 
+    wheel_thread.run = tray_wheel_listener
+    wheel_thread.start()
+
     classic_tray.show()
+    refresh_tray_tooltip()
+    tray_rect_timer = QTimer()
+    tray_rect_timer.timeout.connect(_refresh_tray_rect)
+    tray_rect_timer.start(250)
+    _refresh_tray_rect()
+    volume_timer = QTimer()
+    volume_timer.timeout.connect(refresh_tray_tooltip)
+    volume_timer.start(1000)
+
     app.exec()
 
 if __name__ == '__main__':
