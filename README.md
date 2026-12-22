@@ -7,12 +7,6 @@ Restores Classic Volume Mixer On Windows 11 (sndvol).
 
 <img width="300" height="300" alt="image" src="https://github.com/user-attachments/assets/31127227-50ff-4615-b683-af804ca4a7b9" /><img width="300" height="300" alt="image" src="https://github.com/user-attachments/assets/3d50258a-03e5-46a2-ad1f-79bf2d7fe38b" />
 
-
-
-
-https://github.com/user-attachments/assets/ac7c43d2-e63b-4a1b-b215-33793c6eeee5
-
-
 ## Features
 
 1. Spawn the Classic mixer (sndvol) to bottom right corner of screen by simply clicking the tray icon.
@@ -30,6 +24,8 @@ https://github.com/user-attachments/assets/ac7c43d2-e63b-4a1b-b215-33793c6eeee5
 
 
 5. Supports all task bar locations top,bottom,left,right sndvol adjusts window placement dynamically.
+
+6. Control volume from tray icon using scroll wheel up and down.
 
 
 
