@@ -14,17 +14,25 @@ import win32process
 from pynput import mouse
 from ctypes import wintypes
 from pycaw.pycaw import AudioUtilities
+from pycaw.callbacks import AudioEndpointVolumeCallback
 from PySide6.QtGui import QIcon, QAction
 from PySide6.QtCore import Qt, QSettings, Signal, QObject, QThread, QTimer
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon, QApplication, QMessageBox
 
-window_name = "volume mixer"
 shutting_down = False
 movable = None
 flag = True
+_mute_hook_id = None  # Keyboard hook handle for mute key only
+_volume_callback_instance = None  # Keep reference alive to prevent GC
+_mute_hook_proc = None  # Keep keyboard hook proc reference alive to prevent GC
+# Windows API constants for low-level keyboard hook
+WH_KEYBOARD_LL = 13
+WM_KEYDOWN = 0x0100
+# noinspection SpellCheckingInspection
+WM_SYSKEYDOWN = 0x0104
+VK_VOLUME_MUTE = 0xAD
 x_min,y_min = None,None
 x_max,y_max = None,None
-initial_flag = None
 shortcut_thread = QThread()
 shortcut_thread_running = True
 wheel_thread = QThread()
@@ -34,6 +42,7 @@ current_device_txt = rf"{os.getcwd()}\bin\Current_Device.txt"
 user_32 = ctypes.WinDLL("user32.dll")
 hotkeys = {}
 last_trigger = {}
+hotkey_repeat_delays = {}
 startupinfo = subprocess.STARTUPINFO()
 startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 startupinfo.wShowWindow = win32con.SW_MINIMIZE
@@ -197,9 +206,125 @@ def tray_icon():
 
     def refresh_tray_tooltip():
         pct = get_master_volume_percent()
-        classic_tray.setToolTip(
-            f"Classic Mixer v3.5 - Volume: {pct}%" if pct is not None
-            else "Classic Mixer v3.5")
+        if pct == 0:
+            classic_tray.setToolTip(
+                f"Classic Mixer v3.6 - Muted" if pct is not None
+                else "Classic Mixer v3.6")
+            icon_path = r'Dependency\Resources\sound_muted.ico' if pct == 0 else r'Dependency\Resources\sound.ico'
+            classic_tray.setIcon(QIcon(icon_path))
+        else:
+            classic_tray.setToolTip(
+                f"Classic Mixer v3.6 - Volume: {pct}%" if pct is not None
+                else "Classic Mixer v3.6")
+
+    def refresh_tray_icon_for_mute_state():
+        """Update tray icon based on current mute state."""
+        try:
+            device = AudioUtilities.GetSpeakers()
+            if device is None:
+                return
+            vol = device.EndpointVolume
+            is_muted = bool(vol.GetMute())
+            icon_path = r'Dependency\Resources\sound_muted.ico' if is_muted else r'Dependency\Resources\sound.ico'
+            classic_tray.setIcon(QIcon(icon_path))
+        except (COMError, AttributeError, TypeError, ValueError):
+            pass
+
+    # --- Audio endpoint volume change notification --------------------------
+    # Event-driven: Windows notifies us when mute/volume changes (including
+    # from keyboard media keys), so we can update the icon immediately.
+    _volume_callback_instance = None  # keep reference alive
+
+    class VolumeChangeCallback(AudioEndpointVolumeCallback):
+        def on_notify(self, new_volume, new_mute, event_context, channels, channel_volumes):
+            """Called by Windows when audio endpoint volume or mute changes."""
+            # Schedule icon update on the GUI thread (COM callback may be on different thread)
+            is_muted = bool(new_mute)
+            QTimer.singleShot(0, lambda: _update_icon_for_mute(is_muted))
+
+    def _update_icon_for_mute(is_muted):
+        """Update tray icon for given mute state (called from GUI thread)."""
+        icon_path = r'Dependency\Resources\sound_muted.ico' if is_muted else r'Dependency\Resources\sound.ico'
+        classic_tray.setIcon(QIcon(icon_path))
+
+    def register_volume_change_callback():
+        """Register callback to receive audio endpoint volume/mute change notifications."""
+        global _volume_callback_instance
+        try:
+            device = AudioUtilities.GetSpeakers()
+            if device is None:
+                return
+            vol = device.EndpointVolume
+            _volume_callback_instance = VolumeChangeCallback()
+            vol.RegisterControlChangeNotify(_volume_callback_instance)
+        except (COMError, AttributeError, TypeError, ValueError):
+            pass
+
+    def unregister_volume_change_callback():
+        """Unregister the volume change callback."""
+        global _volume_callback_instance
+        if _volume_callback_instance is not None:
+            try:
+                device = AudioUtilities.GetSpeakers()
+                if device:
+                    vol = device.EndpointVolume
+                    vol.UnregisterControlChangeNotify(_volume_callback_instance)
+            except (COMError, AttributeError, TypeError, ValueError, Exception):
+                # Silently ignore - callback may already be unregistered or device changed
+                pass
+            _volume_callback_instance = None
+
+    # --- Mute-key-only keyboard hook ----------------------------------------
+    # A low-level keyboard hook that ONLY reacts to VK_VOLUME_MUTE (0xAD).
+    # All other keys are passed through untouched via CallNextHookEx.
+    # noinspection SpellCheckingInspection
+    class KBDLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ('vkCode', wintypes.DWORD),
+            ('scanCode', wintypes.DWORD),
+            ('flags', wintypes.DWORD),
+            ('time', wintypes.DWORD),
+            ('dwExtraInfo', ctypes.c_void_p),
+        ]
+
+    _HOOK_PROC_TYPE = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_int, ctypes.c_uint,
+        ctypes.POINTER(KBDLLHOOKSTRUCT), ctypes.c_void_p
+    )
+    _mute_hook_proc = None  # keep reference alive to prevent GC
+
+    def _mute_key_hook_proc(n_code, w_param, l_param, _hook_id=None):
+        """Hook callback: only acts on VK_VOLUME_MUTE, passes everything else."""
+        if n_code >= 0 and w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
+            if l_param:
+                kb = l_param.contents
+                if kb.vkCode == VK_VOLUME_MUTE:
+                    QTimer.singleShot(50, refresh_tray_icon_for_mute_state)
+        return user_32.CallNextHookEx(_hook_id, n_code, w_param, l_param)
+
+    def install_mute_key_hook():
+        """Install a keyboard hook that only detects the mute key."""
+        global _mute_hook_id, _mute_hook_proc
+        try:
+            _mute_hook_proc = _HOOK_PROC_TYPE(_mute_key_hook_proc)
+            _mute_hook_id = user_32.SetWindowsHookExW(WH_KEYBOARD_LL, _mute_hook_proc, 0, 0)
+            if not _mute_hook_id:
+                err = ctypes.get_last_error()
+                signals.error_signal.emit(f"Failed to install mute key hook (error {err})")
+        except Exception as e:
+            signals.error_signal.emit(f"Error installing mute key hook: {e}")
+
+    def remove_mute_key_hook():
+        """Remove the mute-key-only keyboard hook."""
+        global _mute_hook_id, _mute_hook_proc
+        if _mute_hook_id:
+            # noinspection PyBroadException
+            try:
+                user_32.UnhookWindowsHookEx(_mute_hook_id)
+            except Exception:
+                pass
+            _mute_hook_id = None
+            _mute_hook_proc = None
 
     def change_volume(hex_key_code):
         volume_control(hex_key_code)
@@ -283,27 +408,48 @@ def tray_icon():
             "(New-Object -ComObject WScript.Shell).SendKeys([char]173)"
         ]
         run_audio_cycling(cmd)
+        # Update tray icon to reflect mute state (keyboard mute toggles, so check current state)
+        QTimer.singleShot(200, refresh_tray_icon_for_mute_state)
 
-    def register_hotkey(keys, callback):
+    def toggle_mute():
+        """Toggle master mute state globally via the default render endpoint."""
+        try:
+            device = AudioUtilities.GetSpeakers()
+            if device is None:
+                return
+            vol = device.EndpointVolume
+            current = bool(vol.GetMute())
+            vol.SetMute(0 if current else 1, None)
+            # Update tray icon to reflect mute state
+            icon_path = r'Dependency\Resources\sound_muted.ico' if not current else r'Dependency\Resources\sound.ico'
+            classic_tray.setIcon(QIcon(icon_path))
+            QTimer.singleShot(150, refresh_tray_tooltip)
+        except (COMError, AttributeError, TypeError, ValueError):
+            pass
+
+    def register_hotkey(keys, callback, repeat_delay=1.0):
         global hotkeys, last_trigger
-        """Register a hotkey combo like ('CTRL','SHIFT','F12')"""
+        """Register a hotkey combo like ('CTRL','SHIFT','F12') with optional custom repeat delay."""
         combo = frozenset(VK[k] for k in keys)
         hotkeys[combo] = callback
         last_trigger[combo] = 0  # initialize last trigger time
+        hotkey_repeat_delays[combo] = repeat_delay
 
-    def shortcuts_listener(poll_interval=0.1, repeat_delay=0.1):
+    def shortcuts_listener(poll_interval=0.1, repeat_delay=1):
         global shortcut_thread_running
         register_hotkey(("CTRL", "ALT", "LEFT"), signals.cycle_left_signal.emit)
         register_hotkey(("CTRL", "ALT", "RIGHT"), signals.cycle_right_signal.emit)
-        register_hotkey(("CTRL", "ALT", "UP"), signals.volume_up_signal.emit)
-        register_hotkey(("CTRL", "ALT", "DOWN"), signals.volume_down_signal.emit)
+        register_hotkey(("CTRL", "ALT", "UP"), signals.volume_up_signal.emit, repeat_delay=0.1)
+        register_hotkey(("CTRL", "ALT", "DOWN"), signals.volume_down_signal.emit, repeat_delay=0.1)
         register_hotkey(("CTRL", "ALT", "INSERT"), signals.mute_signal.emit)
 
         while shortcut_thread_running:
             for combo, cb in hotkeys.items():
                 if all(user_32.GetAsyncKeyState(vk) & 0x8000 for vk in combo):
                     now = time.time()
-                    if now - last_trigger[combo] > repeat_delay:
+                    # Use per-hotkey repeat delay if set, otherwise use default
+                    delay = hotkey_repeat_delays.get(combo, repeat_delay)
+                    if now - last_trigger[combo] > delay:
                         last_trigger[combo] = now
                         cb()
             time.sleep(poll_interval)
@@ -311,6 +457,8 @@ def tray_icon():
     def close_tray_icon():
         global shortcut_thread_running, shutting_down
         global wheel_thread_running
+        remove_mute_key_hook()  # Remove keyboard hook
+        unregister_volume_change_callback()  # Clean up COM callback
         wheel_thread_running = False
         if wheel_thread.isRunning():
             wheel_thread.quit()
@@ -324,11 +472,13 @@ def tray_icon():
         app.exit()
         sys.exit()
 
-    def on_double_click(reason):
+    def on_tray_activated(reason):
         global flag
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
             launch_and_move_window()
             flag = True
+        elif reason == QSystemTrayIcon.ActivationReason.MiddleClick:
+            signals.toggle_mute_signal.emit()
 
     # noinspection SpellCheckingInspection
     def get_sndvol_window(hwnd, extra):
@@ -577,7 +727,7 @@ def tray_icon():
         if not r:
             launch_normally()
         else:
-            for name, pid, sus_p, hung, n_win in find_risky():
+            for _, pid, sus_p, _, _ in find_risky():
                 if sus_p:
                     psutil.Process(pid).resume()
                     suspended_processes.append(pid)
@@ -713,7 +863,7 @@ def tray_icon():
             remove_start_shortcut()
 
     def shortcut_box_clicked(checked):
-        global initial_flag, shortcut_thread_running, shortcut_thread
+        global shortcut_thread_running, shortcut_thread
         app_settings.setValue("Enable_Shortcuts", checked)
         try:
             if checked:
@@ -751,6 +901,7 @@ def tray_icon():
         volume_up_signal = Signal()
         volume_down_signal = Signal()
         mute_signal = Signal()
+        toggle_mute_signal = Signal()
         error_signal = Signal(str)
 
     app = QApplication(sys.argv)
@@ -761,7 +912,7 @@ def tray_icon():
     app.setStyle("Fusion")
     app_settings = QSettings("7gxycn08@Github", "ClassicMixer")
     classic_tray = QSystemTrayIcon()
-    classic_tray.setToolTip("Classic Mixer v3.5")
+    classic_tray.setToolTip("Classic Mixer v3.6")
     classic_tray.setIcon(QIcon(r'Dependency\Resources\sound.ico'))
     module_available = is_module_installed("AudioDeviceCmdlets")
     signals = Signals()
@@ -771,6 +922,7 @@ def tray_icon():
     signals.volume_down_signal.connect(lambda: change_volume(0xAE))
     signals.error_signal.connect(on_error_show_msg)
     signals.mute_signal.connect(mute)
+    signals.toggle_mute_signal.connect(toggle_mute)
 
     if not module_available:
         install_module()
@@ -814,7 +966,7 @@ def tray_icon():
 
     menu.addActions([sound_output_button, start_box, shortcuts_box, movable_box, about_button, action_exit])
 
-    classic_tray.activated.connect(on_double_click)
+    classic_tray.activated.connect(on_tray_activated)
     classic_tray.setContextMenu(menu)
 
     # Initial start if checked
@@ -827,6 +979,8 @@ def tray_icon():
 
     classic_tray.show()
     refresh_tray_tooltip()
+    register_volume_change_callback()  # Listen for system-wide mute/volume changes
+    install_mute_key_hook()  # Detect hardware mute key (VK_VOLUME_MUTE only)
     tray_rect_timer = QTimer()
     tray_rect_timer.timeout.connect(_refresh_tray_rect)
     tray_rect_timer.start(250)
